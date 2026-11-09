@@ -330,6 +330,15 @@ function changeOptionsForCompatibilityWithRequest(options, httpAgentOptions, htt
     httpsAgentOptions.keepAlive = !!options.forever;
   }
 }
+/**
+ * Normalizes a URL the way every outgoing request helper here does before handing it to axios.
+ * Callers that validate a URL before a request should validate this result, so the check and the fetch see the same string.
+ * @param {string} uri - The URL to normalize.
+ * @returns {string} The normalized URL.
+ */
+function normalizeRequestUri(uri) {
+  return URI.serialize(URI.parse(uri));
+}
 /*
  * Download a URL and return the response.
  * @param {operationContext.Context} ctx - The operation context.
