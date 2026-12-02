@@ -57,5 +57,8 @@
       "node_modules/sharp/build/Release/*",
       "node_modules/sharp/vendor/**/*"
     ]
+  },
+  "overrides": {
+    "ws": "8.23.0"
   }
 }
