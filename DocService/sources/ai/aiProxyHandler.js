@@ -94,7 +94,67 @@ function handleCorsHeaders(req, res, ctx, handleOptions = true) {
   return false; // Not an OPTIONS request or origin not allowed
 }
 
-const safeUrlOrigin = url => (URL.canParse(url) ? new URL(url).origin : null);
+/**
+ * True when the normalized target is the configured base origin+path or strictly under it.
+ * Comparing parsed components blocks userinfo/host tricks (https://api.x.com@evil.com,
+ * https://api.x.com.evil.com), '..' escapes and sibling-prefix borrowing (/v1 vs /v1beta).
+ *
+ * @param {string} baseUrl - Configured provider URL
+ * @param {string} normalizedTarget - Target URL as returned by resolveRequestTarget
+ * @returns {boolean}
+ */
+function isUnderProviderBase(baseUrl, normalizedTarget) {
+  let base;
+  let target;
+  try {
+    base = new URL(baseUrl);
+    target = new URL(normalizedTarget);
+  } catch (_) {
+    return false;
+  }
+  if (base.origin !== target.origin) {
+    return false;
+  }
+  const basePath = base.pathname;
+  // Root base path means the admin trusts the whole origin.
+  if (basePath === '/') {
+    return true;
+  }
+  // Encoded slash, backslash or dot survive URL normalization but a provider or gateway may decode them
+  // and route outside the base path, so they are refused below a path-scoped base.
+  if (/%2f|%5c|%2e/i.test(target.pathname)) {
+    return false;
+  }
+  if (target.pathname === basePath) {
+    return true;
+  }
+  const boundary = basePath.endsWith('/') ? basePath : basePath + '/';
+  return target.pathname.startsWith(boundary);
+}
+
+/**
+ * Turns the caller's target into the exact string utils.httpRequest will send.
+ * httpRequest normalizes the URL again (utils.normalizeRequestUri) before axios parses it, so the
+ * provider check has to run on that form. A target that would still change on httpRequest's own pass is refused.
+ *
+ * @param {unknown} target - body.target from the client
+ * @returns {string|null} URL to check and fetch, or null when it is not usable
+ */
+function resolveRequestTarget(target) {
+  if (typeof target !== 'string' || !URL.canParse(target)) {
+    return null;
+  }
+  let requestUri;
+  try {
+    requestUri = utils.normalizeRequestUri(new URL(target).href);
+  } catch (_) {
+    return null;
+  }
+  if (!URL.canParse(requestUri) || utils.normalizeRequestUri(requestUri) !== requestUri) {
+    return null;
+  }
+  return requestUri;
+}
 
 /**
  * Detects provider type and generates appropriate authentication headers based on URL patterns
@@ -193,14 +253,17 @@ async function proxyRequest(req, res) {
 
     const providerHeaders = {};
     let providerMatched = false;
-    // Determine which API key to use based on the target URL.
-    // Compare origins first to prevent userinfo-SSRF (e.g. https://api.x.com@evil.com)
-    // and subdomain-bypass (e.g. https://api.x.com.evil.com) that startsWith alone would miss.
-    const targetOrigin = uri ? safeUrlOrigin(uri) : null;
-    if (targetOrigin) {
-      for (const tenProvider of Object.values(tenAiApi.providers)) {
-        if (safeUrlOrigin(tenProvider.url) === targetOrigin && uri.startsWith(tenProvider.url)) {
+    // Determine which API key to use based on the target URL
+    // The provider check and the request below use this same string.
+    const requestTarget = resolveRequestTarget(uri);
+    if (requestTarget) {
+      for (const providerName in tenAiApi.providers) {
+        const tenProvider = tenAiApi.providers[providerName];
+        if (tenProvider?.url && isUnderProviderBase(tenProvider.url, requestTarget)) {
           providerMatched = true;
+          uri = requestTarget;
+
+          // Generate appropriate headers based on provider type
           uri = insertKeyToProvider(ctx, tenProvider.url, tenProvider.key, uri, providerHeaders);
           break;
         }
@@ -219,7 +282,7 @@ async function proxyRequest(req, res) {
       return;
     }
 
-    // Merge key in headers; providerHeaders (spread last) always win — axios normalises header names case-insensitively.
+    // Merge key in headers
     const headers = {...body.headers, ...providerHeaders};
 
     // Preserve Accept-Encoding from original request if not explicitly provided
@@ -288,7 +351,9 @@ async function proxyRequest(req, res) {
       requestParams.limit, // Size limit
       requestParams.isInJwtToken, // Filter private requests
       {
-        decompress: false
+        decompress: false,
+        // The provider key is attached to this request; never follow a redirect that would carry it to another host.
+        maxRedirects: 0
       }
     );
 
@@ -379,6 +444,8 @@ async function getPluginSettingsForInterface(ctx) {
 }
 
 module.exports = {
+  isUnderProviderBase,
+  resolveRequestTarget,
   proxyRequest,
   getPluginSettings,
   getPluginSettingsForInterface
