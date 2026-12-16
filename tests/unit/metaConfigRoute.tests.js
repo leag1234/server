@@ -74,8 +74,17 @@ afterEach(() => {
 });
 
 describe('GET /meta/config', () => {
-  test('advertises every url with the default config', async () => {
+  test('does not advertise the document builder with the default config', async () => {
     mockCfg({});
+
+    const body = await (await fetch(configEndpoint)).json();
+
+    expect(body.urls).toMatchObject({converter: '/converter'});
+    expect(body.urls).not.toHaveProperty('docbuilder');
+  });
+
+  test('advertises every url when the document builder is enabled', async () => {
+    mockCfg({[DOCBUILDER_KEY]: true});
 
     const body = await (await fetch(configEndpoint)).json();
 
@@ -110,7 +119,7 @@ describe('GET /meta/config', () => {
   });
 
   test('drops only the converter urls when only the convert service is disabled', async () => {
-    mockCfg({[CONVERT_KEY]: false});
+    mockCfg({[DOCBUILDER_KEY]: true, [CONVERT_KEY]: false});
 
     const body = await (await fetch(configEndpoint)).json();
 

@@ -503,7 +503,7 @@ async function downloadUrlPromise(
   const tenTokenOutboxHeader = ctx.getCfg('services.CoAuthoring.token.outbox.header', cfgTokenOutboxHeader);
   const tenTokenOutboxPrefix = ctx.getCfg('services.CoAuthoring.token.outbox.prefix', cfgTokenOutboxPrefix);
   const sizeLimit = optLimit || Number.MAX_VALUE;
-  uri = URI.serialize(URI.parse(uri));
+  uri = normalizeRequestUri(uri);
   const options = config.util.cloneDeep(tenTenantRequestDefaults);
 
   //baseRequest creates new agent(win-ca injects in globalAgent)
@@ -536,7 +536,11 @@ async function downloadUrlPromise(
     headers,
     signal: optTimeout?.wholeCycle && AbortSignal.timeout ? AbortSignal.timeout(ms(optTimeout.wholeCycle)) : undefined,
     timeout: optTimeout?.connectionAndInactivity ? ms(optTimeout.connectionAndInactivity) : undefined,
-    beforeRedirect: opt_beforeRedirect
+    // both checks run on every hop: the externalRequest rules of a direct request and the rule of the caller
+    beforeRedirect: (redirectOptions, responseDetails) => {
+      options.beforeRedirect?.(redirectOptions, responseDetails);
+      opt_beforeRedirect?.(redirectOptions, responseDetails);
+    }
   };
   try {
     const response = await axios(axiosConfig);
@@ -583,7 +587,7 @@ async function postRequestPromise(ctx, uri, postData, postDataStream, postDataSi
   const tenTenantRequestDefaults = ctx.getCfg('services.CoAuthoring.requestDefaults', cfgRequestDefaults);
   const tenTokenOutboxHeader = ctx.getCfg('services.CoAuthoring.token.outbox.header', cfgTokenOutboxHeader);
   const tenTokenOutboxPrefix = ctx.getCfg('services.CoAuthoring.token.outbox.prefix', cfgTokenOutboxPrefix);
-  uri = URI.serialize(URI.parse(uri));
+  uri = normalizeRequestUri(uri);
   const options = config.util.cloneDeep(tenTenantRequestDefaults);
 
   const httpsAgentOptions = {...https.globalAgent.options, ...options};
@@ -676,7 +680,7 @@ async function postRequestPromise(ctx, uri, postData, postDataStream, postDataSi
  */
 async function httpRequest(ctx, method, uri, opt_headers, opt_body, opt_timeout, opt_limit, opt_filterPrivate, opt_axiosConfig = {}) {
   const tenTenantRequestDefaults = ctx.getCfg('services.CoAuthoring.requestDefaults', cfgRequestDefaults);
-  uri = URI.serialize(URI.parse(uri));
+  uri = normalizeRequestUri(uri);
   const options = config.util.cloneDeep(tenTenantRequestDefaults);
 
   const httpsAgentOptions = {...https.globalAgent.options, ...options};
@@ -745,6 +749,7 @@ async function httpRequest(ctx, method, uri, opt_headers, opt_body, opt_timeout,
 }
 
 exports.axios = axios;
+exports.normalizeRequestUri = normalizeRequestUri;
 exports.httpRequest = httpRequest;
 exports.postRequestPromise = postRequestPromise;
 exports.downloadUrlPromise = downloadUrlPromise;

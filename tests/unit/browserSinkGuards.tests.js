@@ -189,11 +189,11 @@ describe('downloadFile refuses a request that resolves to no source', () => {
     const cfgFalse = withTokenRequiredParams(false);
     const userAuth = {wopiSrc: 'http://private.invalid/w', access_token: 't'};
 
-    // a signed fileInfo with the url-bearing half arriving unsigned must not inherit the private-address exemption
+    // ElixirOffice refuses a source that the verified token does not name: here userAuth arrives unsigned
     download.mockClear();
     const partial = await postDownloadFileBody({token: await mintBrowser({fileInfo: {Size: 10}}), userAuth});
-    expect(partial.status).toBe(200);
-    expect(download.mock.calls[0][5]).toBe(false);
+    expect(partial.status).toBe(403);
+    expect(download).not.toHaveBeenCalled();
 
     // the same request with userAuth inside the token is the legitimate one
     download.mockClear();
@@ -223,10 +223,15 @@ describe('downloadFile refuses a request that resolves to no source', () => {
     ]) {
       download.mockClear();
       const res = await postDownloadFileBody({token: await mintBrowser(payload), ...body});
+      if (!expected) {
+        expect(res.status).toBe(403);
+        expect(download).not.toHaveBeenCalled();
+        continue;
+      }
       expect(res.status).toBe(200);
-      expect(download.mock.calls[0][5]).toBe(expected);
-      // redirects are blocked exactly where the privilege was granted, and left alone where it was not
-      expect(typeof download.mock.calls[0][8]).toBe(expected ? 'function' : 'undefined');
+      expect(download.mock.calls[0][5]).toBe(true);
+      // a privileged fetch does not follow a redirect
+      expect(typeof download.mock.calls[0][8]).toBe('function');
     }
     cfgFalse.mockRestore();
   });
@@ -238,12 +243,11 @@ describe('downloadFile refuses a request that resolves to no source', () => {
       .mockImplementation(() => Promise.resolve({stream: Readable.from([Buffer.from('ok')]), response: {headers: {}, data: null}}));
     const partial = await mintBrowser({fileType: 'pdf'});
 
-    // false: the unsigned body params survive the merge and complete the token, but the url is not treated as signed
+    // false: the unsigned body params survive the merge, but ElixirOffice does not fetch an address that the token does not name
     const cfgFalse = withTokenRequiredParams(false);
     const permissive = await postDownloadFileBody({token: partial, url: 'http://storage/unsigned.pdf', fileType: 'pdf'});
-    expect(permissive.status).toBe(200);
-    expect(download.mock.calls[0][1]).toBe('http://storage/unsigned.pdf');
-    expect(download.mock.calls[0][5]).toBe(false);
+    expect(permissive.status).toBe(403);
+    expect(download).not.toHaveBeenCalled();
     cfgFalse.mockRestore();
     download.mockClear();
 
@@ -274,10 +278,10 @@ describe('downloadFile refuses a request that resolves to no source', () => {
         body: JSON.stringify({token: partial})
       });
 
-    // with browser auth off (the shipped default) the header is a legacy unsigned source and is used as one
+    // with browser auth off the header is an unsigned source: ElixirOffice does not fetch it once a token names something else
     const legacy = withCfg({'services.CoAuthoring.server.tokenRequiredParams': true, 'services.CoAuthoring.token.enable.browser': false});
-    expect((await postWithHeader()).status).toBe(200);
-    expect(download.mock.calls[0][1]).toBe('http://storage/legacy.pdf');
+    expect((await postWithHeader()).status).toBe(403);
+    expect(download).not.toHaveBeenCalled();
     legacy.mockRestore();
     download.mockClear();
 
