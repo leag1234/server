@@ -12,15 +12,27 @@
  * warranty of MERCHANTABILITY or FITNESS FOR A PARTICULAR  PURPOSE. For
  * details, see the GNU AGPL at: http://www.gnu.org/licenses/agpl-3.0.html
  *
+ * You can contact Ascensio System SIA at 20A-6 Ernesta Birznieka-Upish
+ * street, Riga, Latvia, EU, LV-1050.
+ *
  * The  interactive user interfaces in modified source and object code versions
  * of the Program must display Appropriate Legal Notices, as required under
  * Section 5 of the GNU AGPL version 3.
+ *
+ * Pursuant to Section 7(b) of the License you must retain the original Product
+ * logo when distributing the program. Pursuant to Section 7(e) we decline to
+ * grant you any rights under trademark law for use of our trademarks.
  *
  * All the Product's GUI elements, including illustrations and icon sets, as
  * well as technical writing content are licensed under the terms of the
  * Creative Commons Attribution-ShareAlike 4.0 International. See the License
  * terms at http://creativecommons.org/licenses/by-sa/4.0/legalcode
  *
+ */
+
+/*
+ * SPDX-FileCopyrightText: Euro-Office contributors
+ * Modified by Euro-Office contributors, see MODIFICATIONS.txt
  */
 
 'use strict';
@@ -84,7 +96,7 @@ async function executeQuery(ctx, sqlCommand, values = [], noModifyRes = false, n
     return output ?? {rows: [], affectedRows: 0};
   } catch (error) {
     if (!noLog) {
-      ctx.logger.error(`sqlQuery() error while executing query: ${sqlCommand}\n${error.stack}`);
+      ctx.logger.error('sqlQuery() error while executing query: %s', sqlCommand, error);
     }
 
     throw error;
@@ -95,7 +107,7 @@ async function executeQuery(ctx, sqlCommand, values = [], noModifyRes = false, n
         connection.release();
       } catch (error) {
         if (!noLog) {
-          ctx.logger.error(`connection.release() error while executing query: ${sqlCommand}\n${error.stack}`);
+          ctx.logger.error('connection.release() error while executing query: %s', sqlCommand, error);
         }
       }
     }
@@ -104,6 +116,38 @@ async function executeQuery(ctx, sqlCommand, values = [], noModifyRes = false, n
 
 async function closePool() {
   return await pool.end();
+}
+
+async function withTaskResultLock(ctx, docId, condition, action) {
+  const connection = await pool.getConnection();
+  let discard = false;
+  try {
+    await connection.beginTransaction();
+    const [locked] = await connection.query(`SELECT 1 FROM ${cfgTableResult} WHERE tenant=? AND id=? FOR UPDATE`, [ctx.tenant, docId]);
+    let owned = false;
+    if (locked.length > 0) {
+      const [result] = await connection.query(`SELECT * FROM ${cfgTableResult} WHERE ${condition.sql} FOR UPDATE`, condition.values);
+      owned = result.length > 0;
+      if (owned) {
+        await action(result[0]);
+      }
+    }
+    await connection.commit();
+    return owned;
+  } catch (error) {
+    try {
+      await connection.rollback();
+    } catch (_rollbackError) {
+      discard = true;
+    }
+    throw error;
+  } finally {
+    if (discard) {
+      connection.destroy();
+    } else {
+      connection.release();
+    }
+  }
 }
 
 function addSqlParameter(parameter, accumulatedArray) {
@@ -171,3 +215,5 @@ module.exports.closePool = closePool;
 module.exports.addSqlParameter = addSqlParameter;
 module.exports.concatParams = concatParams;
 module.exports.upsert = upsert;
+module.exports.withTaskResultLock = withTaskResultLock;
+module.exports.getAdditionalCondition = parameter => `CAST(additional AS BINARY)=CAST(${parameter} AS BINARY)`;

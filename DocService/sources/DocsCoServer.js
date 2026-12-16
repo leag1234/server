@@ -1,26 +1,41 @@
 /*
- * (c) Copyright Ascensio System SIA 2010-2024
+ * Copyright (C) Ascensio System SIA, 2009-2026
  *
  * This program is a free software product. You can redistribute it and/or
  * modify it under the terms of the GNU Affero General Public License (AGPL)
- * version 3 as published by the Free Software Foundation. In accordance with
- * Section 7(a) of the GNU AGPL its Section 15 shall be amended to the effect
- * that Ascensio System SIA expressly excludes the warranty of non-infringement
- * of any third-party rights.
+ * version 3 as published by the Free Software Foundation, together with the
+ * additional terms provided in the LICENSE file.
  *
  * This program is distributed WITHOUT ANY WARRANTY; without even the implied
- * warranty of MERCHANTABILITY or FITNESS FOR A PARTICULAR  PURPOSE. For
- * details, see the GNU AGPL at: http://www.gnu.org/licenses/agpl-3.0.html
+ * warranty of MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. For
+ * details, see the GNU AGPL at: https://www.gnu.org/licenses/agpl-3.0.html
  *
- * The  interactive user interfaces in modified source and object code versions
- * of the Program must display Appropriate Legal Notices, as required under
+ * You can contact Ascensio System SIA by email at info@onlyoffice.com
+ * or by postal mail at 20A-6 Ernesta Birznieka-Upisha Street, Riga,
+ * LV-1050, Latvia, European Union.
+ *
+ * The interactive user interfaces in modified versions of the Program
+ * are required to display Appropriate Legal Notices in accordance with
  * Section 5 of the GNU AGPL version 3.
  *
- * All the Product's GUI elements, including illustrations and icon sets, as
- * well as technical writing content are licensed under the terms of the
- * Creative Commons Attribution-ShareAlike 4.0 International. See the License
- * terms at http://creativecommons.org/licenses/by-sa/4.0/legalcode
+ * No trademark rights are granted under this License.
  *
+ * All non-code elements of the Product, including illustrations,
+ * icon sets, and technical writing content, are licensed under the
+ * Creative Commons Attribution-ShareAlike 4.0 International License:
+ * https://creativecommons.org/licenses/by-sa/4.0/legalcode
+ *
+ * This license applies only to such non-code elements and does not
+ * modify or replace the licensing terms applicable to the Program's
+ * source code, which remains licensed under the GNU Affero General
+ * Public License v3.
+ *
+ * SPDX-License-Identifier: AGPL-3.0-only
+ */
+
+/*
+ * SPDX-FileCopyrightText: Euro-Office contributors
+ * Modified by Euro-Office contributors, see MODIFICATIONS.txt
  */
 
 /*
@@ -72,7 +87,6 @@ const crypto = require('crypto');
 const pathModule = require('path');
 const {isDeepStrictEqual} = require('util');
 const co = require('co');
-const jwt = require('jsonwebtoken');
 const ms = require('ms');
 const bytes = require('bytes');
 const storage = require('./../../Common/sources/storage/storage-base');
@@ -90,15 +104,17 @@ const gc = require('./gc');
 const shutdown = require('./shutdown');
 const pubsubService = require('./pubsubRabbitMQ');
 const wopiClient = require('./wopiClient');
+const wopiEgress = require('./wopiEgress');
 const queueService = require('./../../Common/sources/taskqueueRabbitMQ');
 const operationContext = require('./../../Common/sources/operationContext');
 const tenantManager = require('./../../Common/sources/tenantManager');
 const aiProxyHandler = require('./ai/aiProxyHandler');
+const {createStartupAttempt} = require('./startupRedis');
+const absentUsers = require('./absentUsers');
+const jwtService = require('./jwtService');
+const {signToken, checkJwt, checkJwtHeader} = jwtService;
 
-const cfgEditorDataStorage = config.get('services.CoAuthoring.server.editorDataStorage');
-const cfgEditorStatStorage = config.get('services.CoAuthoring.server.editorStatStorage');
-const editorDataStorage = require('./' + cfgEditorDataStorage);
-const editorStatStorage = require('./' + (cfgEditorStatStorage || cfgEditorDataStorage));
+const {editorDataStorage, editorStatStorage} = require('./editorDataStorage');
 
 const cfgEditSingleton = config.get('services.CoAuthoring.server.edit_singleton');
 const cfgEditor = config.get('services.CoAuthoring.editor');
@@ -120,7 +136,6 @@ const cfgTokenSessionAlgorithm = config.get('services.CoAuthoring.token.session.
 const cfgTokenSessionExpires = config.get('services.CoAuthoring.token.session.expires');
 const cfgTokenInboxHeader = config.get('services.CoAuthoring.token.inbox.header');
 const cfgTokenInboxPrefix = config.get('services.CoAuthoring.token.inbox.prefix');
-const cfgTokenVerifyOptions = config.util.cloneDeep(config.get('services.CoAuthoring.token.verifyOptions'));
 const cfgForceSaveEnable = config.get('services.CoAuthoring.autoAssembly.enable');
 const cfgForceSaveInterval = config.get('services.CoAuthoring.autoAssembly.interval');
 const cfgQueueRetentionPeriod = config.get('queue.retentionPeriod');
@@ -130,12 +145,14 @@ const cfgMaxRequestChanges = config.get('services.CoAuthoring.server.maxRequestC
 const cfgErrorFiles = config.get('FileConverter.converter.errorfiles');
 const cfgOpenProtectedFile = config.get('services.CoAuthoring.server.openProtectedFile');
 const cfgIsAnonymousSupport = config.get('services.CoAuthoring.server.isAnonymousSupport');
+const cfgAllowLocalNetworkAccessIframes = config.has('security.allowLocalNetworkAccessIframes')
+  ? config.get('security.allowLocalNetworkAccessIframes')
+  : false;
 const cfgTokenRequiredParams = config.get('services.CoAuthoring.server.tokenRequiredParams');
 const cfgImageSize = config.get('services.CoAuthoring.server.limits_image_size');
 const cfgTypesUpload = config.get('services.CoAuthoring.utils.limits_image_types_upload');
 const cfgForceSaveUsingButtonWithoutChanges = config.get('services.CoAuthoring.server.forceSaveUsingButtonWithoutChanges');
 //todo tenant
-const cfgExpDocumentsCron = config.get('services.CoAuthoring.expire.documentsCron');
 const cfgRefreshLockInterval = ms(config.get('wopi.refreshLockInterval'));
 const cfgSocketIoConnection = config.util.cloneDeep(config.get('services.CoAuthoring.socketio.connection'));
 const cfgTableResult = config.get('services.CoAuthoring.sql.tableResult');
@@ -159,15 +176,18 @@ if (process.env.REDIS_SERVER_DB_KEYS_NUM) {
 }
 const clientStatsD = statsDClient.getClient();
 let connections = []; // Active connections
+let io, startupAttempt;
 const lockDocumentsTimerId = {}; //to drop connection that can't unlockDocument
 let pubsub;
 let queue;
 let shutdownFlag = false;
 let preStopFlag = false;
-const expDocumentsStep = gc.getCronStep(cfgExpDocumentsCron);
+let socketIoClosing = false; // this process closed Socket.IO (shutdown); see 'disconnect'
+const expDocumentsStep = gc.getDocumentsExpireStep();
 
 const MIN_SAVE_EXPIRATION = 60000;
 const SHARD_ID = crypto.randomBytes(16).toString('base64'); //16 as guid
+const shardConnectionCounts = require('./shardConnectionCounts').create(SHARD_ID);
 
 const PRECISION = [
   {name: 'hour', val: ms('1h')},
@@ -485,7 +505,7 @@ function addPresence(ctx, conn, updateCunters) {
 }
 async function updatePresence(ctx, conn) {
   if (editorData.updatePresence) {
-    return await editorData.updatePresence(ctx, conn.docId, conn.user.id);
+    return await editorData.updatePresence(ctx, conn.docId, conn.user.id, utils.getConnectionInfoStr(conn));
   } else {
     //todo remove if after 7.6. code for backward compatibility, because redis in separate repo
     return await editorData.addPresence(ctx, conn.docId, conn.user.id, utils.getConnectionInfoStr(conn));
@@ -493,7 +513,7 @@ async function updatePresence(ctx, conn) {
 }
 function removePresence(ctx, conn) {
   return co(function* () {
-    yield editorData.removePresence(ctx, conn.docId, conn.user.id);
+    yield editorData.removePresence(ctx, conn.docId, conn.user.id, conn.id);
     yield updatePresenceCounters(ctx, conn, -1);
   });
 }
@@ -505,15 +525,16 @@ const changeConnectionInfo = co.wrap(function* (ctx, conn, cmd) {
   }
   return false;
 });
-function signToken(ctx, payload, algorithm, expiresIn, secretElem) {
-  return co(function* () {
-    const options = {algorithm, expiresIn};
-    const secret = yield tenantManager.getTenantSecret(ctx, secretElem);
-    return jwt.sign(payload, utils.getJwtHsKey(secret), options);
-  });
-}
 function needSendChanges(conn) {
   return !conn.user?.view || utils.isLiveViewer(conn);
+}
+//a forcesave assembles the full file and sends it to the callback on behalf of the user, so a viewer must not trigger it
+function canStartForceSave(conn) {
+  return !!conn.user && !conn.user.view;
+}
+//a session token does not sign the callback, so a reconnect reuses the one its user index registered at open instead of the client value
+function getSessionCallback(ctx, row, userIndex) {
+  return (row?.callback && sqlBase.UserCallback.prototype.getCallbackByUserIndex(ctx, row.callback, userIndex, true)) || undefined;
 }
 function fillJwtByConnection(ctx, conn) {
   return co(function* () {
@@ -525,11 +546,15 @@ function fillJwtByConnection(ctx, conn) {
     doc.key = conn.docId;
     doc.permissions = conn.permissions;
     doc.ds_encrypted = conn.encrypted;
+    doc.referenceData = conn.referenceData;
+    doc.title = conn.fileName;
     const edit = payload.editorConfig;
     //todo
     //edit.callbackUrl = callbackUrl;
     //edit.lang = conn.lang;
-    //edit.mode = conn.mode;
+    // the mode must come back on reconnect, otherwise the client alone decides it and a viewer returns as an editor
+    // a view-only connection stays view-only, whatever mode the client asked for
+    edit.mode = conn.user?.view ? 'view' : conn.mode;
     const user = edit.user;
     user.id = conn.user.idOriginal;
     user.name = conn.user.username;
@@ -545,9 +570,12 @@ function fillJwtByConnection(ctx, conn) {
     // edit.ds_sessionId = conn.sessionId;
     edit.ds_sessionTimeConnect = conn.sessionTimeConnect;
 
-    return yield signToken(ctx, payload, tenTokenSessionAlgorithm, tenTokenSessionExpires / 1000, commonDefines.c_oAscSecretType.Session);
+    // signed with the key derived for the session family, so an inbox token cannot pass at a session sink even where both read one secret file
+    return yield signToken(ctx, constants.JWT_PURPOSE_EDITOR_SESSION, payload, tenTokenSessionAlgorithm, tenTokenSessionExpires / 1000);
   });
 }
+
+const getAllowLocalNetworkAccess = ctx => ctx.getCfg('security.allowLocalNetworkAccessIframes', cfgAllowLocalNetworkAccessIframes) === true;
 
 function sendData(ctx, conn, data) {
   conn.emit('message', data);
@@ -640,17 +668,17 @@ function* updateEditUsers(ctx, licenseInfo, userId, anonym, isLiveViewer) {
     yield editorStat.addPresenceUniqueUsersOfMonth(ctx, userId, period, {anonym, firstOpenDate: now.toISOString()});
   }
 }
-function* getEditorsCount(ctx, docId, opt_hvals) {
+function* getEditorsCount(ctx, docId, opt_presenceEntries) {
   let elem,
     editorsCount = 0;
-  let hvals;
-  if (opt_hvals) {
-    hvals = opt_hvals;
+  let presenceEntries;
+  if (opt_presenceEntries) {
+    presenceEntries = opt_presenceEntries;
   } else {
-    hvals = yield editorData.getPresence(ctx, docId, connections);
+    presenceEntries = yield editorData.getPresence(ctx, docId, connections);
   }
-  for (let i = 0; i < hvals.length; ++i) {
-    elem = JSON.parse(hvals[i]);
+  for (let i = 0; i < presenceEntries.length; ++i) {
+    elem = JSON.parse(presenceEntries[i]);
     if (!elem.view && !elem.isCloseCoAuthoring) {
       editorsCount++;
       break;
@@ -658,8 +686,8 @@ function* getEditorsCount(ctx, docId, opt_hvals) {
   }
   return editorsCount;
 }
-function* hasEditors(ctx, docId, opt_hvals) {
-  const editorsCount = yield* getEditorsCount(ctx, docId, opt_hvals);
+function* hasEditors(ctx, docId, opt_presenceEntries) {
+  const editorsCount = yield* getEditorsCount(ctx, docId, opt_presenceEntries);
   return editorsCount > 0;
 }
 function* isUserReconnect(ctx, docId, userId, connectionId) {
@@ -704,16 +732,41 @@ async function publish(ctx, data, optDocId, optUserId, opt_pubsub) {
   return needPublish;
 }
 function* addTask(data, priority, opt_queue, opt_expiration) {
+  yield wopiEgress.attachPinnedOrigin(data.getCtx(), data.getCmd());
   const realQueue = opt_queue ? opt_queue : queue;
   yield realQueue.addTask(data, priority, opt_expiration);
 }
-function* addResponse(data, opt_queue) {
+function* addResponse(data, opt_queue, opt_requireConfirm) {
   const realQueue = opt_queue ? opt_queue : queue;
-  yield realQueue.addResponse(data);
+  yield realQueue.addResponse(data, opt_requireConfirm);
 }
-function* addDelayed(data, ttl, opt_queue) {
+// A delayed retry whose response could not be published goes back into the
+// delayed queue for another round of this length (a final save's round waits
+// as long as its next infrastructure retry would: each round uses one up).  If
+// that fails too, the dead letter is requeued after this wait, at most
+// DEAD_LETTER_MAX_REQUEUES times (counted here: a requeued dead letter comes
+// back unchanged). Failed abandonment shares this budget; exhaustion leaves
+// the delivery unacknowledged until the broker redelivers it after recovery.
+const DEAD_LETTER_REQUEUE_DELAY_MS = 2000;
+const DEAD_LETTER_MAX_REQUEUES = 30;
+// Per process: a letter that moved to another instance is forgotten here after
+// an hour.
+const deadLetterRequeues = new Map();
+function countDeadLetterRequeue(key) {
+  const now = Date.now();
+  for (const [entryKey, entry] of deadLetterRequeues) {
+    if (now - entry.at > 3600000) {
+      deadLetterRequeues.delete(entryKey);
+    }
+  }
+  const entry = deadLetterRequeues.get(key);
+  const count = (entry?.count || 0) + 1;
+  deadLetterRequeues.set(key, {...entry, count, at: now});
+  return count;
+}
+function* addDelayed(data, ttl, opt_queue, opt_requireConfirm) {
   const realQueue = opt_queue ? opt_queue : queue;
-  yield realQueue.addDelayed(data, ttl);
+  yield realQueue.addDelayed(data, ttl, opt_requireConfirm);
 }
 function* removeResponse(data) {
   yield queue.removeResponse(data);
@@ -745,28 +798,25 @@ async function sendServerRequest(ctx, uri, dataObject, opt_checkAndFixAuthorizat
   let auth;
   if (utils.canIncludeOutboxAuthorization(ctx, uri)) {
     const secret = await tenantManager.getTenantSecret(ctx, commonDefines.c_oAscSecretType.Outbox);
-    const bodyToken = utils.fillJwtForRequest(ctx, dataObject, secret, true);
-    auth = utils.fillJwtForRequest(ctx, dataObject, secret, false);
+    const bodyToken = utils.fillJwtForRequest(ctx, constants.JWT_OUTBOUND_OPERATION_CALLBACK, dataObject, secret, true);
+    auth = utils.fillJwtForRequest(ctx, constants.JWT_OUTBOUND_OPERATION_CALLBACK, dataObject, secret, false);
     const authLen = auth.length;
     if (opt_checkAndFixAuthorizationLength && !opt_checkAndFixAuthorizationLength(auth, dataObject)) {
-      auth = utils.fillJwtForRequest(ctx, dataObject, secret, false);
+      auth = utils.fillJwtForRequest(ctx, constants.JWT_OUTBOUND_OPERATION_CALLBACK, dataObject, secret, false);
       ctx.logger.warn('authorization too large. Use body token instead. size reduced from %d to %d', authLen, auth.length);
     }
     dataObject.setToken(bodyToken);
   }
-  const headers = {'Content-Type': 'application/json'};
+  // Status callbacks are one-shot POSTs; do not reuse stale keep-alive sockets.
+  const headers = {'Content-Type': 'application/json', Connection: 'close'};
   //isInJwtToken is true because callbackUrl is required field in jwt token
-  const postRes = await utils.postRequestPromise(
-    ctx,
-    uri,
-    JSON.stringify(dataObject),
-    undefined,
-    undefined,
-    tenCallbackRequestTimeout,
-    auth,
-    tenTokenEnableRequestInbox,
+  const postRes = await utils.postRequestPromise(ctx, uri, {
+    data: JSON.stringify(dataObject),
+    timeout: tenCallbackRequestTimeout,
+    authorization: auth,
+    isInJwtToken: tenTokenEnableRequestInbox,
     headers
-  );
+  });
   ctx.logger.debug('postData response: data = %s', postRes.body);
   return postRes.body;
 }
@@ -791,7 +841,7 @@ function parseUrl(ctx, callbackUrl) {
       href: parseObject.href
     };
   } catch (e) {
-    ctx.logger.error('error parseUrl %s: %s', callbackUrl, e.stack);
+    ctx.logger.error('error parseUrl %s:', callbackUrl, e);
     result = null;
   }
 
@@ -799,12 +849,14 @@ function parseUrl(ctx, callbackUrl) {
 }
 
 async function getCallback(ctx, id, opt_userIndex) {
+  const selectRes = await taskResult.select(ctx, id);
+  return getCallbackFromRow(ctx, selectRes[0], opt_userIndex);
+}
+function getCallbackFromRow(ctx, row, opt_userIndex) {
   let callbackUrl = null;
   let baseUrl = null;
   let wopiParams = null;
-  const selectRes = await taskResult.select(ctx, id);
-  if (selectRes.length > 0) {
-    const row = selectRes[0];
+  if (row) {
     if (row.callback) {
       callbackUrl = sqlBase.UserCallback.prototype.getCallbackByUserIndex(ctx, row.callback, opt_userIndex);
       wopiParams = wopiClient.parseWopiCallback(ctx, callbackUrl, row.callback);
@@ -931,6 +983,20 @@ async function getForceSaveUrl(ctx, baseUrl, convertInfo) {
   return null;
 }
 
+// A losing Form/Internal request can still report an active force-save.
+// Reread the store because checkAndStartForceSave returns undefined for both
+// an active save and a missing winner; storage errors must propagate.
+async function markForceSaveInProgress(ctx, docId, type, res) {
+  if (res.startedForceSave || (commonDefines.c_oAscForceSaveTypes.Form !== type && commonDefines.c_oAscForceSaveTypes.Internal !== type)) {
+    return;
+  }
+  const forceSave = await editorData.getForceSave(ctx, docId);
+  if (forceSave?.started && !forceSave.ended) {
+    res.ok = true;
+    res.inProgress = true;
+  }
+}
+
 async function applyForceSaveCache(
   ctx,
   docId,
@@ -980,6 +1046,7 @@ async function applyForceSaveCache(
         await editorData.checkAndSetForceSave(ctx, docId, forceSave.time, forceSave.index, false, false, null);
         res.startedForceSave = await editorData.checkAndStartForceSave(ctx, docId);
         res.ok = !!res.startedForceSave;
+        await markForceSaveInProgress(ctx, docId, type, res);
       }
     } else {
       res.notModified = true;
@@ -1000,6 +1067,7 @@ async function applyForceSaveCache(
     }
     res.startedForceSave = await editorData.checkAndStartForceSave(ctx, docId);
     res.ok = !!res.startedForceSave;
+    await markForceSaveInProgress(ctx, docId, type, res);
     return res;
   } else if (commonDefines.c_oAscForceSaveTypes.Form === type || commonDefines.c_oAscForceSaveTypes.Internal === type) {
     res.ok = true;
@@ -1083,7 +1151,8 @@ async function startForceSave(
         const selectRes = await taskResult.select(ctx, docId);
         if (selectRes.length > 0) {
           res.code = commonDefines.c_oAscServerCommandErrors.NotModified;
-          if (forceSave) {
+          //the result reaches the browser, and only the relative save needs the link, so never hand out a download link for other types
+          if (forceSave && commonDefines.c_oAscForceSaveTypes.Internal === type) {
             res.url = await getForceSaveUrl(ctx, baseUrl, forceSave.convertInfo);
           }
         } else {
@@ -1179,7 +1248,7 @@ async function saveRelativeFromChanges(ctx, conn, responseKey, data) {
   let forceSaveRes;
   if (tenTokenEnableBrowser || token) {
     docId = null;
-    const checkJwtRes = await checkJwt(ctx, token, commonDefines.c_oAscSecretType.Browser);
+    const checkJwtRes = await checkJwt(ctx, token, constants.JWT_PURPOSE_BROWSER_SAVE_RELATIVE);
     if (checkJwtRes.decoded) {
       docId = checkJwtRes.decoded.key;
     } else {
@@ -1248,7 +1317,7 @@ function* startRPC(ctx, conn, responseKey, data) {
   switch (data.type) {
     case 'sendForm': {
       let forceSaveRes;
-      if (conn.user) {
+      if (canStartForceSave(conn)) {
         //isPrint - to remove forms
         const jsonParams = {documentLayout: {isPrint: true}};
         forceSaveRes = yield startForceSave(
@@ -1269,6 +1338,9 @@ function* startRPC(ctx, conn, responseKey, data) {
           undefined,
           jsonParams
         );
+      } else {
+        ctx.logger.warn('startRPC sendForm access deny: view = %s', conn.user?.view);
+        forceSaveRes = {code: commonDefines.c_oAscServerCommandErrors.UnknownError, time: null, inProgress: false};
       }
       if (!forceSaveRes || commonDefines.c_oAscServerCommandErrors.NoError !== forceSaveRes.code || forceSaveRes.inProgress) {
         sendDataRpc(ctx, conn, responseKey, forceSaveRes);
@@ -1294,32 +1366,98 @@ function* startRPC(ctx, conn, responseKey, data) {
   }
   ctx.logger.debug('startRPC end');
 }
-function handleDeadLetter(data, ack) {
+// Optional queue injection exercises dead-letter recovery without starting the HTTP server.
+exports.handleDeadLetter = handleDeadLetter;
+function handleDeadLetter(data, ack, opt_nack, opt_isDeliveryLive, opt_queue) {
   return co(function* () {
     const ctx = new operationContext.Context();
+    let requeue = false;
+    let shouldAck = true;
+    let cmd;
+    let requeueKey;
+    let abandoning = false;
+    const isLive = () => !opt_isDeliveryLive || opt_isDeliveryLive();
+    function* abandon() {
+      abandoning = true;
+      const entry = deadLetterRequeues.get(requeueKey);
+      deadLetterRequeues.set(requeueKey, {...entry, abandoning: true, count: entry?.count || 0, at: Date.now()});
+      yield canvasService.abandonSfcRetry(ctx, cmd);
+      deadLetterRequeues.delete(requeueKey);
+    }
     try {
+      if (!isLive()) {
+        return;
+      }
       let isRequeued = false;
       const task = new commonDefines.TaskQueueData(JSON.parse(data));
       if (task) {
         ctx.initFromTaskQueueData(task);
+        cmd = task.getCmd();
+        requeueKey = `${ctx.tenant}/${cmd.getDocId()}/${cmd.getSaveKey()}/${cmd.getAttempt()}`;
         yield ctx.initTenantCache();
-        const cmd = task.getCmd();
+        if (!isLive()) {
+          return;
+        }
+        // A failed terminal transition must resume abandonment, not publication.
+        if ('sfc' === cmd.getCommand() && deadLetterRequeues.get(requeueKey)?.abandoning) {
+          yield* abandon();
+          return;
+        }
         ctx.logger.warn('handleDeadLetter start: %s', data);
         const forceSave = cmd.getForceSave();
         if (forceSave && commonDefines.c_oAscForceSaveTypes.Timeout == forceSave.getType()) {
           const actualForceSave = yield editorData.getForceSave(ctx, cmd.getDocId());
+          if (!isLive()) {
+            return;
+          }
           //check that there are no new changes
           if (actualForceSave && forceSave.getTime() === actualForceSave.time && forceSave.getIndex() === actualForceSave.index) {
             //requeue task
-            yield* addTask(task, constants.QUEUE_PRIORITY_VERY_LOW, undefined, getForceSaveExpiration(ctx));
+            yield* addTask(task, constants.QUEUE_PRIORITY_VERY_LOW, opt_queue, getForceSaveExpiration(ctx));
             isRequeued = true;
           }
         } else if (!forceSave && task.getFromChanges()) {
-          yield* addTask(task, constants.QUEUE_PRIORITY_NORMAL, undefined);
+          yield* addTask(task, constants.QUEUE_PRIORITY_NORMAL, opt_queue);
           isRequeued = true;
         } else if (cmd.getAttempt()) {
           ctx.logger.warn('handleDeadLetter addResponse delayed = %d', cmd.getAttempt());
-          yield* addResponse(task);
+          // The dead letter is the only copy of a delayed retry, with all its
+          // state.  Publish it with broker confirmation.
+          try {
+            yield* addResponse(task, opt_queue, true);
+            if (isLive()) {
+              deadLetterRequeues.delete(requeueKey);
+            }
+          } catch (err) {
+            if (!isLive()) {
+              return;
+            }
+            // Response channel unavailable: put the retry back into the delayed
+            // queue for another round rather than hold or spin on the dead
+            // letter (which would block other dead letters on ActiveMQ).  Each
+            // round counts against the save's infrastructure budget; past it the save
+            // is given up as after its own retries, within the window its pending
+            // status lasts (isUpdateVersionExpired).
+            ctx.logger.warn('handleDeadLetter addResponse error:', err);
+            const isSfc = 'sfc' === cmd.getCommand();
+            if (isSfc && canvasService.isSfcRetryBudgetExhausted(ctx, cmd)) {
+              yield* abandon();
+            } else {
+              // A fixed short round would use the budget up long before the
+              // window that the save's pending status lasts.
+              const delay = isSfc ? canvasService.getSfcInfraRetryDelay(ctx, cmd) : DEAD_LETTER_REQUEUE_DELAY_MS;
+              cmd.setAttempt((cmd.getAttempt() || 0) + 1);
+              try {
+                yield* addDelayed(task, delay, opt_queue, true);
+                if (isLive()) {
+                  deadLetterRequeues.delete(requeueKey);
+                }
+              } catch (delayErr) {
+                requeue = !!opt_nack;
+                throw delayErr;
+              }
+            }
+          }
         } else {
           //simulate error response
           cmd.setStatusInfo(constants.CONVERT_DEAD_LETTER);
@@ -1328,9 +1466,43 @@ function handleDeadLetter(data, ack) {
       }
       ctx.logger.warn('handleDeadLetter end: requeue = %s', isRequeued);
     } catch (err) {
-      ctx.logger.error('handleDeadLetter error: %s', err.stack);
+      ctx.logger.error('handleDeadLetter error:', err);
+      if (!isLive()) {
+        return;
+      }
+      if ('sfc' === cmd?.getCommand()) {
+        // Keep a valid final save until recovery or its terminal transition succeeds.
+        // Without a nack callback it remains unacked for broker redelivery.
+        shouldAck = false;
+        const count = countDeadLetterRequeue(requeueKey);
+        requeue = !!opt_nack && count <= DEAD_LETTER_MAX_REQUEUES;
+        if (!abandoning && count > DEAD_LETTER_MAX_REQUEUES) {
+          try {
+            yield* abandon();
+            shouldAck = true;
+            requeue = false;
+          } catch (abandonErr) {
+            ctx.logger.error('handleDeadLetter abandonment error:', abandonErr);
+          }
+        }
+        if (!shouldAck && count > DEAD_LETTER_MAX_REQUEUES) {
+          ctx.logger.error('handleDeadLetter: automatic requeues exhausted; delivery remains unacknowledged for broker redelivery');
+        }
+      }
     } finally {
-      ack();
+      if (shouldAck && !requeue && isLive()) {
+        ack();
+      }
+    }
+    if (requeue && isLive()) {
+      yield new Promise(resolve => setTimeout(resolve, DEAD_LETTER_REQUEUE_DELAY_MS));
+      try {
+        if (isLive()) {
+          opt_nack();
+        }
+      } catch (err) {
+        ctx.logger.error('handleDeadLetter requeue error:', err);
+      }
     }
   });
 }
@@ -1404,7 +1576,7 @@ async function sendStatusDocument(ctx, docId, bChangeBase, opt_userAction, opt_u
     replyData = await sendServerRequest(ctx, uri, sendData);
   } catch (err) {
     replyData = null;
-    ctx.logger.error('postData error: url = %s;data = %j %s', uri, sendData, err.stack);
+    ctx.logger.error('postData error: url = %s;data = %j', uri, sendData, err);
   }
   await onReplySendStatusDocument(ctx, docId, replyData);
   return sendData;
@@ -1415,7 +1587,7 @@ function parseReplyData(ctx, replyData) {
     try {
       res = JSON.parse(replyData);
     } catch (e) {
-      ctx.logger.error('error parseReplyData: data = %s %s', replyData, e.stack);
+      ctx.logger.error('error parseReplyData: data = %s', replyData, e);
       res = null;
     }
   }
@@ -1511,41 +1683,126 @@ function* bindEvents(ctx, docId, callback, baseUrl, opt_userAction, opt_userData
   }
   return null;
 }
-const unlockWopiDoc = co.wrap(function* (ctx, docId, opt_userIndex) {
-  //wopi unlock
-  const getRes = yield getCallback(ctx, docId, opt_userIndex);
-  if (getRes && getRes.wopiParams && getRes.wopiParams.userAuth && 'view' !== getRes.wopiParams.userAuth.mode) {
-    const unlockRes = yield wopiClient.unlock(ctx, getRes.wopiParams);
-    const unlockInfo = wopiClient.getWopiUnlockMarker(getRes.wopiParams);
-    if (unlockInfo && unlockRes) {
-      yield canvasService.commandOpenStartPromise(ctx, docId, undefined, unlockInfo);
+const unlockWopiDoc = co.wrap(function* (ctx, docId, opt_userIndex, opt_changesMask) {
+  let unlockInfo;
+  const unlock = async lockedRow => {
+    const getRes = opt_changesMask ? getCallbackFromRow(ctx, lockedRow, opt_userIndex) : await getCallback(ctx, docId, opt_userIndex);
+    if (getRes?.wopiParams?.userAuth && 'view' !== getRes.wopiParams.userAuth.mode) {
+      // Unlock is best effort: a retry may get 409 (already unlocked), and an
+      // expired lock or token must not prevent a save from completing.
+      if (await wopiClient.unlock(ctx, getRes.wopiParams)) {
+        unlockInfo = wopiClient.getWopiUnlockMarker(getRes.wopiParams);
+      }
+    }
+  };
+  if (opt_changesMask) {
+    // Read credentials and send UNLOCK while this save still owns the row.
+    // The preceding storage cleanup has already released its lock.
+    if (!(yield taskResult.withCleanupOwnership(ctx, opt_changesMask, unlock))) {
+      return false;
+    }
+  } else {
+    yield unlock();
+  }
+  if (unlockInfo) {
+    if (opt_changesMask) {
+      // A write on another connection would deadlock inside the ownership
+      // lock. Append conditionally after releasing it; never upsert a new row.
+      const task = new taskResult.TaskResultData();
+      task.tenant = ctx.tenant;
+      task.key = docId;
+      task.callback = unlockInfo;
+      const updated = yield taskResult.updateIf(ctx, task, opt_changesMask);
+      return updated.affectedRows > 0;
+    }
+    yield canvasService.commandOpenStartPromise(ctx, docId, undefined, unlockInfo);
+  }
+  return true;
+});
+// opt_changesMask: the task row as the caller holds it.  Nothing is cleaned if
+// the row no longer matches it (false: the caller's next attempt finds out),
+// and the changes are deleted only while it still does.
+// opt_cleanupOptions: {preserveSavedClaim} keeps the saved-state entries a
+// final save still in flight needs (see savedState.js); {skipWopiUnlock} skips
+// the WOPI UNLOCK (and its task-row update) at the end.
+function* cleanDocumentOnExit(ctx, docId, deleteChanges, opt_userIndex, opt_savedClaimId, opt_changesMask, opt_cleanupOptions) {
+  const tenForgottenFiles = ctx.getCfg('services.CoAuthoring.server.forgottenfiles', cfgForgottenFiles);
+  const preserveSavedClaim = opt_cleanupOptions?.preserveSavedClaim === true;
+  if (opt_changesMask) {
+    const selectRes = yield taskResult.select(ctx, docId);
+    const row = selectRes[0];
+    if (!canvasService.taskResultMatchesMask(row, opt_changesMask)) {
+      // Editor data, forgotten files and the WOPI lock are a new owner's now.
+      return false;
     }
   }
-});
-function* cleanDocumentOnExit(ctx, docId, deleteChanges, opt_userIndex) {
-  const tenForgottenFiles = ctx.getCfg('services.CoAuthoring.server.forgottenfiles', cfgForgottenFiles);
 
   //clean redis (redisKeyPresenceSet and redisKeyPresenceHash removed with last element)
-  yield editorData.cleanDocumentOnExit(ctx, docId);
+  const cleanupResult = preserveSavedClaim
+    ? yield editorData.cleanDocumentOnExit(ctx, docId, opt_savedClaimId, {preserveSavedClaim: true})
+    : yield editorData.cleanDocumentOnExit(ctx, docId, opt_savedClaimId);
+  if (cleanupResult !== true) {
+    return false;
+  }
   if (preStopFlag && editorStatProxy?.deleteKey) {
     yield editorStatProxy.deleteKey(docId);
   }
   //remove changes
   if (deleteChanges) {
-    yield taskResult.restoreInitialPassword(ctx, docId);
-    sqlBase.deleteChanges(ctx, docId, null);
+    // Conditional like the change deletion: a session that took the row over
+    // since the check above keeps its password.
+    yield taskResult.restoreInitialPassword(ctx, docId, opt_changesMask);
+    if (opt_changesMask) {
+      yield taskResult.deleteChangesIf(ctx, opt_changesMask);
+    } else {
+      // A failed deletion fails the cleanup (an encrypted save
+      // answers saveFile with 400): changes left behind silently would be
+      // replayed by the next open on top of the file that already has them.
+      yield sqlBase.deleteChangesPromise(ctx, docId, null);
+    }
     //delete forgotten after successful send on callbackUrl
-    yield storage.deletePath(ctx, docId, tenForgottenFiles);
+    if (opt_changesMask) {
+      const cleaned = yield taskResult.withCleanupOwnership(ctx, opt_changesMask, () => storage.deletePath(ctx, docId, tenForgottenFiles));
+      if (!cleaned) {
+        return false;
+      }
+    } else {
+      yield storage.deletePath(ctx, docId, tenForgottenFiles);
+    }
   }
-  yield unlockWopiDoc(ctx, docId, opt_userIndex);
+  if (opt_cleanupOptions?.skipWopiUnlock === true) {
+    return true;
+  }
+  return yield unlockWopiDoc(ctx, docId, opt_userIndex, opt_changesMask);
 }
-function* cleanDocumentOnExitNoChanges(ctx, docId, opt_userId, opt_userIndex, opt_forceClose, opt_deleteChanges) {
+/**
+ * Clean up after the final viewer leaves, while preserving a saved-state claim
+ * that an in-flight callback may still need to acknowledge.
+ *
+ * It never sends a WOPI UNLOCK.  The lock belongs to the editors: an editor's own exit
+ * releases it when there was no save, and the final save releases it in its
+ * cleanup (or leaves it to the host's lock expiry when it is abandoned).  An
+ * UNLOCK here has no ownership mask and would race a final save still in
+ * flight: the host could reject its PutFile or let a third party lock the file
+ * mid-save.
+ */
+function* cleanDocumentAfterFinalViewerExit(ctx, docId) {
+  return yield* cleanDocumentOnExit(ctx, docId, false, undefined, undefined, undefined, {preserveSavedClaim: true, skipWopiUnlock: true});
+}
+// opt_closeStatus ({sent}) lets a retried caller send the status only once:
+// it is skipped when `sent` is true and set to true once the status was sent.
+function* cleanDocumentOnExitNoChanges(ctx, docId, opt_userId, opt_userIndex, opt_forceClose, opt_deleteChanges, opt_closeStatus) {
   const userAction = opt_userId ? new commonDefines.OutputAction(commonDefines.c_oAscUserAction.Out, opt_userId) : null;
-  // We send that everyone is gone and there are no changes (to set the status on the server about the end of editing)
-  yield sendStatusDocument(ctx, docId, c_oAscChangeBase.No, userAction, opt_userIndex, undefined, undefined, undefined, opt_forceClose);
+  if (!opt_closeStatus?.sent) {
+    // We send that everyone is gone and there are no changes (to set the status on the server about the end of editing)
+    yield sendStatusDocument(ctx, docId, c_oAscChangeBase.No, userAction, opt_userIndex, undefined, undefined, undefined, opt_forceClose);
+    if (opt_closeStatus) {
+      opt_closeStatus.sent = true;
+    }
+  }
   //if the user entered the document, the connection was broken, all information was deleted on the server,
   //when the connection is restored, the userIndex will be saved and it will match the userIndex of the next user
-  yield* cleanDocumentOnExit(ctx, docId, opt_deleteChanges || false, opt_userIndex);
+  return yield* cleanDocumentOnExit(ctx, docId, opt_deleteChanges || false, opt_userIndex);
 }
 
 function createSaveTimer(ctx, docId, opt_userId, opt_userIndex, opt_userLcid, opt_queue, opt_noDelay, opt_initShardKey) {
@@ -1596,64 +1853,25 @@ function createSaveTimer(ctx, docId, opt_userId, opt_userIndex, opt_userLcid, op
   });
 }
 
-function checkJwt(ctx, token, type) {
-  return co(function* () {
-    const tenTokenVerifyOptions = ctx.getCfg('services.CoAuthoring.token.verifyOptions', cfgTokenVerifyOptions);
-
-    const res = {decoded: null, description: null, code: null, token};
-    const secret = yield tenantManager.getTenantSecret(ctx, type);
-    if (undefined == secret) {
-      ctx.logger.warn('empty secret: token = %s', token);
-    }
-    try {
-      res.decoded = jwt.verify(token, utils.getJwtHsKey(secret), tenTokenVerifyOptions);
-      ctx.logger.debug('checkJwt success: decoded = %j', res.decoded);
-    } catch (err) {
-      ctx.logger.warn('checkJwt error: name = %s message = %s token = %s', err.name, err.message, token);
-      if ('TokenExpiredError' === err.name) {
-        res.code = constants.JWT_EXPIRED_CODE;
-        res.description = constants.JWT_EXPIRED_REASON + err.message;
-      } else if ('JsonWebTokenError' === err.name) {
-        res.code = constants.JWT_ERROR_CODE;
-        res.description = constants.JWT_ERROR_REASON + err.message;
-      }
-    }
-    return res;
-  });
-}
-function checkJwtHeader(ctx, req, opt_header, opt_prefix, opt_secretType) {
-  return co(function* () {
-    const tenTokenInboxHeader = ctx.getCfg('services.CoAuthoring.token.inbox.header', cfgTokenInboxHeader);
-    const tenTokenInboxPrefix = ctx.getCfg('services.CoAuthoring.token.inbox.prefix', cfgTokenInboxPrefix);
-
-    const header = opt_header || tenTokenInboxHeader;
-    const prefix = opt_prefix || tenTokenInboxPrefix;
-    const secretType = opt_secretType || commonDefines.c_oAscSecretType.Inbox;
-    const authorization = req.get(header);
-    if (authorization && authorization.startsWith(prefix)) {
-      const token = authorization.substring(prefix.length);
-      return yield checkJwt(ctx, token, secretType);
-    }
-    return null;
-  });
-}
-function getRequestParams(ctx, req, _opt_isNotInBody) {
+function getRequestParams(ctx, req, purpose) {
   return co(function* () {
     const tenTokenEnableRequestInbox = ctx.getCfg('services.CoAuthoring.token.enable.request.inbox', cfgTokenEnableRequestInbox);
     const tenTokenRequiredParams = ctx.getCfg('services.CoAuthoring.server.tokenRequiredParams', cfgTokenRequiredParams);
     const tenTokenInboxHeader = ctx.getCfg('services.CoAuthoring.token.inbox.header', cfgTokenInboxHeader);
     const tenTokenInboxPrefix = ctx.getCfg('services.CoAuthoring.token.inbox.prefix', cfgTokenInboxPrefix);
 
-    const res = {code: constants.NO_ERROR, description: '', isDecoded: false, params: undefined};
+    // three views of one request: wireParams is what arrived unsigned, signedParams is what the token carried, params is what the request acts on
+    const res = {code: constants.NO_ERROR, description: '', isDecoded: false, params: undefined, signedParams: {}, wireParams: {}};
     if (req.body && Buffer.isBuffer(req.body) && req.body.length > 0) {
       try {
         res.params = JSON.parse(req.body.toString('utf8'));
       } catch (err) {
-        ctx.logger.debug('getRequestParams error parsing json body: %s', err.stack);
+        ctx.logger.debug('getRequestParams error parsing json body:', err);
       }
     }
     if (!res.params) {
-      res.params = req.query;
+      // a copy, not the live object: the merge below would otherwise rewrite req.query, and proxyCommand forwards it verbatim on the shard hop
+      res.params = utils.assignOwnSafe({}, req.query);
     }
     const authorization = req.get(tenTokenInboxHeader);
     const hasBodyToken = !!res.params?.token;
@@ -1662,26 +1880,27 @@ function getRequestParams(ctx, req, _opt_isNotInBody) {
       res.code = constants.VKEY;
       let checkJwtRes;
       if (res.params.token) {
-        checkJwtRes = yield checkJwt(ctx, res.params.token, commonDefines.c_oAscSecretType.Inbox);
+        checkJwtRes = yield checkJwt(ctx, res.params.token, purpose);
       } else {
-        checkJwtRes = yield checkJwtHeader(ctx, req);
+        checkJwtRes = yield checkJwtHeader(ctx, req, purpose);
+      }
+      // a rejected or absent token must not leave attacker-controlled request params behind
+      if (!checkJwtRes || !checkJwtRes.decoded) {
+        res.params = {};
       }
       if (checkJwtRes) {
         if (checkJwtRes.decoded) {
           res.code = constants.NO_ERROR;
           res.isDecoded = true;
-          // Keep verified claims separate from optional unsigned request fields.
-          res.tokenParams = {...checkJwtRes.decoded, ...checkJwtRes.decoded.payload, ...checkJwtRes.decoded.query};
+          // header tokens keep their fields under payload/query, so the signed view has to be the same flattening the effective one gets
+          res.signedParams = utils.mergeJwtDecodedParams({}, checkJwtRes.decoded);
           if (tenTokenRequiredParams) {
             res.params = {};
+          } else {
+            // the wire view exists only where the wire survives; it is taken before the merge, or a field the token also names would look like one it never had
+            res.wireParams = utils.assignOwnSafe({}, res.params);
           }
-          Object.assign(res.params, checkJwtRes.decoded);
-          if (!utils.isEmptyObject(checkJwtRes.decoded.payload)) {
-            Object.assign(res.params, checkJwtRes.decoded.payload);
-          }
-          if (!utils.isEmptyObject(checkJwtRes.decoded.query)) {
-            Object.assign(res.params, checkJwtRes.decoded.query);
-          }
+          utils.mergeJwtDecodedParams(res.params, checkJwtRes.decoded);
         } else if (constants.JWT_EXPIRED_CODE == checkJwtRes.code) {
           res.code = constants.VKEY_KEY_EXPIRE;
         }
@@ -1696,16 +1915,16 @@ function getLicenseNowUtc() {
   const now = new Date();
   return Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate(), now.getUTCHours(), now.getUTCMinutes(), now.getUTCSeconds()) / 1000;
 }
-const getParticipantMap = co.wrap(function* (ctx, docId, opt_hvals) {
+const getParticipantMap = co.wrap(function* (ctx, docId, opt_presenceEntries) {
   const participantsMap = [];
-  let hvals;
-  if (opt_hvals) {
-    hvals = opt_hvals;
+  let presenceEntries;
+  if (opt_presenceEntries) {
+    presenceEntries = opt_presenceEntries;
   } else {
-    hvals = yield editorData.getPresence(ctx, docId, connections);
+    presenceEntries = yield editorData.getPresence(ctx, docId, connections);
   }
-  for (let i = 0; i < hvals.length; ++i) {
-    const elem = JSON.parse(hvals[i]);
+  for (let i = 0; i < presenceEntries.length; ++i) {
+    const elem = JSON.parse(presenceEntries[i]);
     if (!elem.isCloseCoAuthoring) {
       participantsMap.push(elem);
     }
@@ -1757,6 +1976,7 @@ exports.editorData = editorData;
 exports.editorStat = editorStat;
 exports.editorStatProxy = editorStatProxy;
 exports.sendData = sendData;
+exports.getAllowLocalNetworkAccess = getAllowLocalNetworkAccess;
 exports.modifyConnectionForPassword = modifyConnectionForPassword;
 exports.parseUrl = parseUrl;
 exports.parseReplyData = parseReplyData;
@@ -1776,14 +1996,21 @@ exports.getIsPreStop = getIsPreStop;
 exports.hasChanges = hasChanges;
 exports.cleanDocumentOnExitPromise = co.wrap(cleanDocumentOnExit);
 exports.cleanDocumentOnExitNoChangesPromise = co.wrap(cleanDocumentOnExitNoChanges);
+exports.cleanDocumentAfterFinalViewerExitPromise = co.wrap(cleanDocumentAfterFinalViewerExit);
 exports.unlockWopiDoc = unlockWopiDoc;
 exports.setForceSave = setForceSave;
 exports.startForceSave = startForceSave;
 exports.resetForceSaveAfterChanges = resetForceSaveAfterChanges;
 exports.getExternalChangeInfo = getExternalChangeInfo;
-exports.checkJwt = checkJwt;
 exports.getRequestParams = getRequestParams;
+// the JWT layer lives in jwtService; re-exported so existing callers and tests keep one entry point
+exports.checkJwt = checkJwt;
 exports.checkJwtHeader = checkJwtHeader;
+exports.canStartForceSave = canStartForceSave;
+exports.fillJwtByConnection = fillJwtByConnection;
+exports.getSessionCallback = getSessionCallback;
+exports.startRPCPromise = co.wrap(startRPC);
+exports.validateJwtPayloadForOperation = jwtService.validateJwtPayloadForOperation;
 
 async function encryptPasswordParams(ctx, data) {
   let dataWithPassword;
@@ -1822,7 +2049,10 @@ async function encryptPasswordParams(ctx, data) {
 exports.encryptPasswordParams = encryptPasswordParams;
 exports.getOpenFormatByEditor = getOpenFormatByEditor;
 exports.install = function (server, app, callbackFunction) {
-  const io = new Server(server, cfgSocketIoConnection);
+  socketIoClosing = false;
+  startupAttempt?.cancel();
+  const installStartup = (startupAttempt = createStartupAttempt(callbackFunction, operationContext.global.logger));
+  io = new Server(server, cfgSocketIoConnection);
 
   io.use((socket, next) => {
     co(function* () {
@@ -1838,15 +2068,15 @@ exports.install = function (server, app, callbackFunction) {
         const handshake = socket.handshake;
         const token = handshake?.auth?.session || handshake?.auth?.token;
         if (tenTokenEnableBrowser || token) {
-          const secretType = handshake?.auth?.session ? commonDefines.c_oAscSecretType.Session : commonDefines.c_oAscSecretType.Browser;
-          checkJwtRes = yield checkJwt(ctx, token, secretType);
+          const purpose = handshake?.auth?.session ? constants.JWT_PURPOSE_EDITOR_SESSION : constants.JWT_PURPOSE_BROWSER_OPEN;
+          checkJwtRes = yield checkJwt(ctx, token, purpose);
           if (!checkJwtRes.decoded) {
             res = new Error('not authorized');
             res.data = {code: checkJwtRes.code, description: checkJwtRes.description};
           }
         }
       } catch (err) {
-        ctx.logger.error('io.use error: %s', err.stack);
+        ctx.logger.error('io.use error:', err);
       } finally {
         ctx.logger.info('io.use end');
         next(res);
@@ -1902,7 +2132,13 @@ exports.install = function (server, app, callbackFunction) {
               (conn.isCloseCoAuthoring || (conn.user && conn.user.view)) &&
               ('getLock' == data.type || 'saveChanges' == data.type || 'isSaveLock' == data.type)
             ) {
-              ctx.logger.warn('conn.user.view||isCloseCoAuthoring access deny: type = %s', data.type);
+              ctx.logger.warn(
+                'conn.user.view||isCloseCoAuthoring access deny: type = %s; view = %s; isCloseCoAuthoring = %s; editorType = %s',
+                data.type,
+                conn.user?.view,
+                conn.isCloseCoAuthoring,
+                conn.editorType
+              );
               sendDataDisconnectReason(ctx, conn, constants.ACCESS_DENIED_CODE, constants.ACCESS_DENIED_REASON);
               conn.disconnect(true);
               return;
@@ -1913,7 +2149,7 @@ exports.install = function (server, app, callbackFunction) {
                 try {
                   yield* auth(ctx, conn, data);
                 } catch (err) {
-                  ctx.logger.error('auth error: %s', err.stack);
+                  ctx.logger.error('auth error:', err);
                   sendDataDisconnectReason(ctx, conn, constants.ACCESS_DENIED_CODE, constants.ACCESS_DENIED_REASON);
                   conn.disconnect(true);
                   return;
@@ -1962,7 +2198,7 @@ exports.install = function (server, app, callbackFunction) {
                 break;
               case 'forceSaveStart': {
                 let forceSaveRes;
-                if (conn.user) {
+                if (canStartForceSave(conn)) {
                   forceSaveRes = yield startForceSave(
                     ctx,
                     docId,
@@ -1980,6 +2216,7 @@ exports.install = function (server, app, callbackFunction) {
                     conn
                   );
                 } else {
+                  ctx.logger.warn('forceSaveStart access deny: view = %s', conn.user?.view);
                   forceSaveRes = {code: commonDefines.c_oAscServerCommandErrors.UnknownError, time: null};
                 }
                 sendData(ctx, conn, {type: 'forceSaveStart', messages: forceSaveRes});
@@ -2003,7 +2240,7 @@ exports.install = function (server, app, callbackFunction) {
               }
             }
           } catch (e) {
-            ctx.logger.error('error receiving response: type = %s %s', data && data.type ? data.type : 'null', e.stack);
+            ctx.logger.error('error receiving response: type = %s', data && data.type ? data.type : 'null', e);
           }
         });
       });
@@ -2012,17 +2249,22 @@ exports.install = function (server, app, callbackFunction) {
           const ctx = new operationContext.Context();
           try {
             ctx.initFromConnection(conn);
+            if (socketIoClosing) {
+              // Exiting: keep the editor data for a reconnect elsewhere, as a killed process would (see absentUsers.js).
+              ctx.logger.info('closeDocument skipped: the server is shutting down');
+              return;
+            }
             yield ctx.initTenantCache();
             yield* closeDocument(ctx, conn, reason);
           } catch (err) {
-            ctx.logger.error('Error conn close: %s', err.stack);
+            ctx.logger.error('Error conn close:', err);
           }
         });
       });
 
       _checkLicense(ctx, conn);
     } catch (err) {
-      ctx.logger.error('connection error: %s', err.stack);
+      ctx.logger.error('connection error:', err);
       sendDataDisconnectReason(ctx, conn, constants.DROP_CODE, constants.DROP_REASON);
       conn.disconnect(true);
     }
@@ -2072,6 +2314,7 @@ exports.install = function (server, app, callbackFunction) {
       return;
     }
     let hvals;
+    let localPresenceEmpty = false;
     let participantsTimestamp;
     const tmpUser = conn.user;
     const isView = tmpUser.view;
@@ -2090,12 +2333,14 @@ exports.install = function (server, app, callbackFunction) {
         yield removePresence(ctx, conn);
         hvals = yield editorData.getPresence(ctx, docId, connections);
         participantsTimestamp = Date.now();
-        if (hvals.length <= 0) {
+        localPresenceEmpty = hvals.length <= 0;
+        if (localPresenceEmpty) {
           yield editorData.removePresenceDocument(ctx, docId);
         }
       }
     } else {
       if (!conn.isCloseCoAuthoring && !isView) {
+        yield updatePresenceCounters(ctx, conn, -1); // counted as an editor until now, as a viewer below
         modifyConnectionEditorToView(ctx, conn);
         conn.isCloseCoAuthoring = true;
         yield addPresence(ctx, conn, true);
@@ -2194,8 +2439,9 @@ exports.install = function (server, app, callbackFunction) {
           );
         }
       } else {
-        if (preStopFlag && hvals?.length <= 0 && editorStatProxy?.deleteKey) {
-          yield editorStatProxy.deleteKey(docId);
+        if (localPresenceEmpty) {
+          const left = yield hasChanges(ctx, docId); // GC no longer sees the document: save what a dead editor left
+          yield left ? createSaveTimer(ctx, docId, null, null, null, undefined, true, true) : co(cleanDocumentAfterFinalViewerExit(ctx, docId));
         }
       }
       const sessionType = isView ? 'view' : 'edit';
@@ -2342,7 +2588,7 @@ exports.install = function (server, app, callbackFunction) {
           yield* checkEndAuthLock(ctx, true, false, docId, userId);
           yield* publishCloseUsersConnection(ctx, docId, [userId], false, constants.DROP_CODE, constants.DROP_REASON);
         } catch (e) {
-          ctx.logger.error('lockDocumentsTimerId error: %s', e.stack);
+          ctx.logger.error('lockDocumentsTimerId error:', e);
         }
       });
     }, 1000 * tenExpLockDoc);
@@ -2572,10 +2818,10 @@ exports.install = function (server, app, callbackFunction) {
     return name;
   }
   function isEditMode(permissions, mode) {
-    //like this.api.asc_setViewMode(!this.appOptions.isEdit && !this.appOptions.isRestrictedEdit);
-    //https://github.com/ONLYOFFICE/web-apps/blob/4a7879b4f88f315fe94d9f7d97c0ed8aa9f82221/apps/documenteditor/main/app/controller/Main.js#L1743
-    //todo permissions in embed editor
-    //https://github.com/ONLYOFFICE/web-apps/blob/72b8350c71e7b314b63b8eec675e76156bb4a2e4/apps/documenteditor/forms/app/controller/ApplicationController.js#L627
+    // this is the ceiling of rights taken from the token, not a copy of any client formula
+    // the client may only lower it, by sending mode 'view' or by calling asc_setCanSendChanges, and the server sees only the first
+    // every client condition that allows writing to the server must stay a subset of this
+    //todo the ceiling ignores editorType and fileType, so fillForms and review count even for editors that do not support them
     return (
       (!mode || mode !== 'view') &&
       (!permissions || permissions.edit !== false || permissions.review === true || permissions.comment === true || permissions.fillForms === true)
@@ -2660,6 +2906,16 @@ exports.install = function (server, app, callbackFunction) {
     }
     return res;
   }
+  /**
+   * @param {object} [referenceData] - integrator file reference, its structure differs per integrator
+   * @returns {object|undefined} the primitive fields only
+   */
+  function pickReferenceData(referenceData) {
+    const fields = Object.entries(referenceData instanceof Object ? referenceData : {}).filter(
+      ([, value]) => typeof value === 'string' || typeof value === 'number'
+    );
+    return fields.length > 0 ? Object.fromEntries(fields) : undefined;
+  }
   function fillDataFromJwt(ctx, decoded, data) {
     let res = true;
     const openCmd = data.openCmd;
@@ -2682,6 +2938,8 @@ exports.install = function (server, app, callbackFunction) {
         //not '=' because if it jwt from previous version, we must use values from data
         Object.assign(data.permissions, doc.permissions);
       }
+      data.referenceData = pickReferenceData(doc.referenceData);
+      data.fileName = doc.title;
       if (openCmd) {
         if (null != doc.fileType) {
           openCmd.format = doc.fileType;
@@ -2798,16 +3056,20 @@ exports.install = function (server, app, callbackFunction) {
     const tenTokenRequiredParams = ctx.getCfg('services.CoAuthoring.server.tokenRequiredParams', cfgTokenRequiredParams);
 
     //TODO: Do authorization etc. check md5 or query db
-    ctx.logger.debug('auth time: %d', data.time);
+    ctx.logger.debug('auth time: %d; requestedMode = %s; format = %s', data.time, data.mode, data.openCmd?.format);
     if (data.token && data.user) {
+      // only taken from a validated token, never from the client message
+      delete data.referenceData;
+      delete data.fileName;
       ctx.setUserId(data.user.id);
       const [licenseInfo] = yield tenantManager.getTenantLicense(ctx);
       let isDecoded = false;
+      let isSessionAuth = false;
       //check jwt
       const token = data.jwtSession || data.jwtOpen;
       if (tenTokenEnableBrowser || token) {
-        const secretType = data.jwtSession ? commonDefines.c_oAscSecretType.Session : commonDefines.c_oAscSecretType.Browser;
-        const checkJwtRes = yield checkJwt(ctx, token, secretType);
+        const purpose = data.jwtSession ? constants.JWT_PURPOSE_EDITOR_SESSION : constants.JWT_PURPOSE_BROWSER_OPEN;
+        const checkJwtRes = yield checkJwt(ctx, token, purpose);
         if (checkJwtRes.decoded) {
           isDecoded = true;
           const decoded = checkJwtRes.decoded;
@@ -2818,6 +3080,7 @@ exports.install = function (server, app, callbackFunction) {
           } else if (decoded.editorConfig && undefined !== decoded.editorConfig.ds_sessionTimeConnect) {
             //reconnection
             fillDataFromJwtRes = fillDataFromJwt(ctx, decoded, data);
+            isSessionAuth = true;
           } else if (decoded.version) {
             //version required, but maybe add new type like jwtSession?
             //version history
@@ -2851,10 +3114,18 @@ exports.install = function (server, app, callbackFunction) {
         }
       }
       ctx.setUserId(data.user.id);
+      ctx.setReferenceData(data.referenceData);
+      ctx.setFileName(data.fileName);
 
       const docId = data.docid;
       const user = data.user;
 
+      //todo minimize select calls on opening
+      const result = yield taskResult.select(ctx, docId);
+      const resultRow = result.length > 0 ? result[0] : null;
+      if (isSessionAuth) {
+        data.documentCallbackUrl = getSessionCallback(ctx, resultRow, user.indexUser);
+      }
       let wopiParams = null,
         wopiParamsFull = null,
         openedAtStr;
@@ -2872,9 +3143,6 @@ exports.install = function (server, app, callbackFunction) {
           cmd.setWithAuthorization(true);
         }
       }
-      //todo minimize select calls on opening
-      const result = yield taskResult.select(ctx, docId);
-      const resultRow = result.length > 0 ? result[0] : null;
       if (wopiParams) {
         if (resultRow && resultRow.callback) {
           wopiParamsFull = wopiClient.parseWopiCallback(ctx, data.documentCallbackUrl, resultRow.callback);
@@ -2954,7 +3222,10 @@ exports.install = function (server, app, callbackFunction) {
       const curUserId = curUserIdOriginal + curIndexUser;
       conn.tenant = tenantManager.getTenantByConnection(ctx, conn);
       conn.docId = data.docid;
+      conn.referenceData = data.referenceData;
+      conn.fileName = data.fileName;
       conn.permissions = data.permissions;
+      conn.mode = data.mode;
       conn.user = {
         id: curUserId,
         idOriginal: curUserIdOriginal,
@@ -3056,25 +3327,31 @@ exports.install = function (server, app, callbackFunction) {
           commonDefines.FileStatus.SaveVersion === status ||
           (!bIsRestore &&
             commonDefines.FileStatus.UpdateVersion === status &&
-            Date.now() - result[0]['status_info'] * 60000 > tenExpUpdateVersionStatus)
+            canvasService.isUpdateVersionExpired(ctx, result[0], tenExpUpdateVersionStatus))
         ) {
-          let newStatus = commonDefines.FileStatus.Ok;
+          let updated;
           if (commonDefines.FileStatus.UpdateVersion === status) {
-            ctx.logger.warn('UpdateVersion expired');
-            //FileStatus.None to open file again from new url
-            newStatus = commonDefines.FileStatus.None;
+            // An expired save: open the file again from the integrator's URL
+            // (FileStatus.None), unless the save left its changes behind (an
+            // abandoned save, or a cleanup that never ran): then resume from the
+            // cache with them, so that they are neither lost nor applied twice.
+            const newStatus = yield canvasService.takeOverAbandonedSaveForOpen(ctx, docId, result[0]);
+            updated = undefined !== newStatus;
+          } else {
+            const newStatus = commonDefines.FileStatus.Ok;
+            // Update the status of the file (the build is in progress, you need to stop it)
+            const updateMask = new taskResult.TaskResultData();
+            updateMask.tenant = ctx.tenant;
+            updateMask.key = docId;
+            updateMask.status = status;
+            updateMask.statusInfo = result[0]['status_info'];
+            const updateTask = new taskResult.TaskResultData();
+            updateTask.status = newStatus;
+            updateTask.statusInfo = constants.NO_ERROR;
+            const updateIfRes = yield taskResult.updateIf(ctx, updateTask, updateMask);
+            updated = updateIfRes.affectedRows > 0;
           }
-          // Update the status of the file (the build is in progress, you need to stop it)
-          const updateMask = new taskResult.TaskResultData();
-          updateMask.tenant = ctx.tenant;
-          updateMask.key = docId;
-          updateMask.status = status;
-          updateMask.statusInfo = result[0]['status_info'];
-          const updateTask = new taskResult.TaskResultData();
-          updateTask.status = newStatus;
-          updateTask.statusInfo = constants.NO_ERROR;
-          const updateIfRes = yield taskResult.updateIf(ctx, updateTask, updateMask);
-          if (!(updateIfRes.affectedRows > 0)) {
+          if (!updated) {
             // error version
             //log level is debug because error handled via refreshFile
             yield* sendFileErrorAuth(ctx, conn, data.sessionId, 'Update Version error', constants.UPDATE_VERSION_CODE, true);
@@ -3153,7 +3430,7 @@ exports.install = function (server, app, callbackFunction) {
               yield* sendFileErrorAuth(ctx, conn, data.sessionId, 'Restore error. Document modified.', constants.RESTORE_CODE, true);
             }
           } catch (err) {
-            ctx.logger.error('DataBase error: %s', err.stack);
+            ctx.logger.error('DataBase error:', err);
             yield* sendFileErrorAuth(ctx, conn, data.sessionId, 'DataBase error', constants.RESTORE_CODE, true);
           }
         } else {
@@ -3213,7 +3490,7 @@ exports.install = function (server, app, callbackFunction) {
       const userAction = new commonDefines.OutputAction(commonDefines.c_oAscUserAction.In, tmpUser.idOriginal);
       //make async request to speed up file opening
       sendStatusDocument(ctx, docId, c_oAscChangeBase.No, userAction, userIndex, documentCallback, conn.baseUrl).catch(err =>
-        ctx.logger.error('endAuth sendStatusDocument error: %s', err.stack)
+        ctx.logger.error('endAuth sendStatusDocument error:', err)
       );
       if (!bIsRestore) {
         //check forgotten file
@@ -3888,11 +4165,12 @@ exports.install = function (server, app, callbackFunction) {
             customization: licenseInfo.customization,
             advancedApi: licenseInfo.advancedApi
           },
-          aiPluginSettings: pluginSettings
+          aiPluginSettings: pluginSettings,
+          allowLocalNetworkAccess: getAllowLocalNetworkAccess(ctx)
         });
         ctx.logger.info('_checkLicense end');
       } catch (err) {
-        ctx.logger.error('_checkLicense error: %s', err.stack);
+        ctx.logger.error('_checkLicense error:', err);
       }
     });
   }
@@ -4129,7 +4407,7 @@ exports.install = function (server, app, callbackFunction) {
             ctx.logger.debug('pubsub unknown message type:%s', msg);
         }
       } catch (err) {
-        ctx.logger.error('pubsub message error: %s', err.stack);
+        ctx.logger.error('pubsub message error:', err);
       }
     });
   };
@@ -4202,7 +4480,7 @@ exports.install = function (server, app, callbackFunction) {
           if (constants.CONN_CLOSED === conn.conn.readyState) {
             ctx.logger.error('expireDoc connection closed');
           }
-          yield updatePresence(ctx, conn);
+          yield updatePresence(ctx, conn).catch(err => ctx.logger.error('expireDoc updatePresence error (refreshing the others):', err));
           if (utils.isLiveViewer(conn)) {
             countLiveViewByShard++;
             tenant.countLiveViewByShard++;
@@ -4214,14 +4492,13 @@ exports.install = function (server, app, callbackFunction) {
             tenant.countEditByShard++;
           }
         }
+        yield absentUsers.release(connections, editorData, publish);
         for (const tenantId in tenants) {
           if (Object.hasOwn(tenants, tenantId)) {
             ctx.setTenant(tenantId);
             const tenant = tenants[tenantId];
             yield* collectStats(ctx, tenant.countEditByShard, tenant.countLiveViewByShard, tenant.countViewByShard);
-            yield editorStat.setEditorConnectionsCountByShard(ctx, SHARD_ID, tenant.countEditByShard);
-            yield editorStat.setLiveViewerConnectionsCountByShard(ctx, SHARD_ID, tenant.countLiveViewByShard);
-            yield editorStat.setViewerConnectionsCountByShard(ctx, SHARD_ID, tenant.countViewByShard);
+            yield shardConnectionCounts.set(editorStat, ctx, tenant.countEditByShard, tenant.countLiveViewByShard, tenant.countViewByShard);
             if (clientStatsD) {
               //todo with multitenant
               const countEdit = yield editorStat.getEditorConnectionsCount(ctx, connections);
@@ -4239,13 +4516,11 @@ exports.install = function (server, app, callbackFunction) {
           aggregationCtx.init(tenantManager.getDefautTenant(), ctx.docId, ctx.userId);
           //yield ctx.initTenantCache();//no need
           yield* collectStats(aggregationCtx, countEditByShard, countLiveViewByShard, countViewByShard);
-          yield editorStat.setEditorConnectionsCountByShard(aggregationCtx, SHARD_ID, countEditByShard);
-          yield editorStat.setLiveViewerConnectionsCountByShard(aggregationCtx, SHARD_ID, countLiveViewByShard);
-          yield editorStat.setViewerConnectionsCountByShard(aggregationCtx, SHARD_ID, countViewByShard);
+          yield shardConnectionCounts.set(editorStat, aggregationCtx, countEditByShard, countLiveViewByShard, countViewByShard);
         }
         ctx.initDefault();
       } catch (err) {
-        ctx.logger.error('expireDoc error: %s', err.stack);
+        ctx.logger.error('expireDoc error:', err);
       } finally {
         setTimeout(expireDoc, expDocumentsStep);
       }
@@ -4284,7 +4559,7 @@ exports.install = function (server, app, callbackFunction) {
         ctx.initDefault();
         ctx.logger.info('refreshWopiLock end');
       } catch (err) {
-        ctx.logger.error('refreshWopiLock error:%s', err.stack);
+        ctx.logger.error('refreshWopiLock error:', err);
       } finally {
         setTimeout(refreshWopiLock, cfgRefreshLockInterval);
       }
@@ -4296,7 +4571,7 @@ exports.install = function (server, app, callbackFunction) {
   pubsub.on('message', pubsubOnMessage);
   pubsub.init(err => {
     if (null != err) {
-      operationContext.global.logger.error('createPubSub error: %s', err.stack);
+      operationContext.global.logger.error('createPubSub error:', err);
     }
 
     queue = new queueService();
@@ -4304,7 +4579,7 @@ exports.install = function (server, app, callbackFunction) {
     queue.on('response', canvasService.receiveTask);
     queue.init(true, true, false, true, true, true, err => {
       if (null != err) {
-        operationContext.global.logger.error('createTaskQueue error: %s', err.stack);
+        operationContext.global.logger.error('createTaskQueue error:', err);
       }
       gc.startGC();
 
@@ -4315,23 +4590,13 @@ exports.install = function (server, app, callbackFunction) {
       ];
       const requestPromises = tables.map(table => isSchemaCompatible(table));
 
-      Promise.all(requestPromises).then(
-        checkResult => {
-          if (checkResult.includes(false)) {
-            return;
-          }
-          editorData
-            .connect()
-            .then(() => editorStat.connect())
-            .then(() => callbackFunction())
-            .catch(err => {
-              operationContext.global.logger.error('editorData error: %s', err.stack);
-            });
-        },
-        error => operationContext.global.logger.error('getTableColumns error: %s', error.stack)
-      );
+      installStartup.finish(Promise.all(requestPromises), {editorData, editorStat});
     });
   });
+};
+exports.cancelStartup = function () {
+  startupAttempt?.cancel();
+  startupAttempt = undefined;
 };
 exports.setLicenseInfo = async function (globalCtx, data, original) {
   tenantManager.setDefLicense(data, original);
@@ -4396,13 +4661,31 @@ exports.healthCheck = function (req, res) {
       output = true;
       ctx.logger.info('healthCheck end');
     } catch (err) {
-      ctx.logger.error('healthCheck error %s', err.stack);
+      ctx.logger.error('healthCheck error', err);
     } finally {
       res.setHeader('Content-Type', 'text/plain');
       res.send(output.toString());
     }
   });
 };
+// the carrier and the two routing keys are transport, not command input: proxyCommand adds the shard key on the internal hop, so it can never be signed
+const COMMAND_TRANSPORT_FIELDS = new Set(['token', constants.SHARD_KEY_API_NAME, constants.SHARD_KEY_WOPI_NAME]);
+// A verified command must be exactly the token: every field here selects the action, so one that arrived on the wire without the token
+// naming the same value is refused by name rather than dropped, which would silently turn a valid-looking request into a different command.
+// The comparison is against the wire view, taken before the merge, because the merge has already let the signed value win by then.
+function unsignedCommandFields(authRes) {
+  const signed = authRes.signedParams || {};
+  const names = [];
+  for (const name of Object.keys(authRes.wireParams || {})) {
+    if (COMMAND_TRANSPORT_FIELDS.has(name)) {
+      continue;
+    }
+    if (!Object.prototype.hasOwnProperty.call(signed, name) || !isDeepStrictEqual(authRes.wireParams[name], signed[name])) {
+      names.push(name);
+    }
+  }
+  return names;
+}
 function validateInputParams(ctx, authRes, command) {
   const commandsWithoutKey = ['version', 'license', 'getForgottenList'];
   const isValidWithoutKey = commandsWithoutKey.includes(command.c);
@@ -4473,17 +4756,13 @@ async function proxyCommand(ctx, req, params) {
   }
   ctx.logger.info('commandFromServer proxy request with "key" to correctly process commands in sharded cluster to url:%s', url);
   //isInJwtToken is true because 'command' is always internal
-  return await utils.postRequestPromise(
-    ctx,
-    url,
-    req.body,
-    null,
-    req.body.length,
-    tenCallbackRequestTimeout,
-    undefined,
-    tenTokenEnableRequestInbox,
-    req.headers
-  );
+  return await utils.postRequestPromise(ctx, url, {
+    data: req.body,
+    dataSize: req.body.length,
+    timeout: tenCallbackRequestTimeout,
+    isInJwtToken: tenTokenEnableRequestInbox,
+    headers: req.headers
+  });
 }
 /**
  * Server commands handler.
@@ -4625,11 +4904,18 @@ exports.commandFromServer = function (req, res) {
       ctx.initFromRequest(req);
       yield ctx.initTenantCache();
       ctx.logger.info('commandFromServer start');
-      const authRes = yield getRequestParams(ctx, req);
+      const authRes = yield getRequestParams(ctx, req, constants.JWT_PURPOSE_COMMAND);
       const params = authRes.params;
+      const unsigned = authRes.isDecoded ? unsignedCommandFields(authRes) : [];
       // Key is document id
       output.key = params.key;
-      output.error = validateInputParams(ctx, authRes, params);
+      if (unsigned.length > 0) {
+        // only the names, never the values, and only the first few: the list is attacker-sized
+        ctx.logger.warn('commandFromServer refused: %d field(s) did not come from the token: %j', unsigned.length, unsigned.slice(0, 10));
+        output.error = commonDefines.c_oAscServerCommandErrors.Token;
+      } else {
+        output.error = validateInputParams(ctx, authRes, params);
+      }
       if (output.error === commonDefines.c_oAscServerCommandErrors.NoError) {
         if (params.key && !req.query[constants.SHARD_KEY_API_NAME] && !req.query[constants.SHARD_KEY_WOPI_NAME] && process.env.DEFAULT_SHARD_KEY) {
           postRes = yield proxyCommand(ctx, req, params);
@@ -4640,7 +4926,7 @@ exports.commandFromServer = function (req, res) {
       }
     } catch (err) {
       output.error = commonDefines.c_oAscServerCommandErrors.UnknownError;
-      ctx.logger.error('Error commandFromServer: %s', err.stack);
+      ctx.logger.error('Error commandFromServer:', err);
     } finally {
       let outputBuffer;
       if (postRes) {
@@ -4656,6 +4942,12 @@ exports.commandFromServer = function (req, res) {
   });
 };
 
+exports.close = async function () {
+  socketIoClosing = true;
+  await io?.close?.();
+  await shardConnectionCounts.clear(editorStat);
+};
+
 exports.shutdown = function (req, res) {
   return co(function* () {
     let output = false;
@@ -4666,7 +4958,7 @@ exports.shutdown = function (req, res) {
       ctx.logger.info('shutdown start');
       output = yield shutdown.shutdown(ctx, editorStat, req.method === 'PUT');
     } catch (err) {
-      ctx.logger.error('shutdown error %s', err.stack);
+      ctx.logger.error('shutdown error', err);
     } finally {
       res.setHeader('Content-Type', 'text/plain');
       res.send(output.toString());
@@ -4687,7 +4979,7 @@ exports.preStop = async function (req, res) {
     }
     output = true;
   } catch (err) {
-    ctx.logger.error('preStop error %s', err.stack);
+    ctx.logger.error('preStop error', err);
   } finally {
     res.setHeader('Content-Type', 'text/plain');
     res.send(output.toString());
@@ -4718,7 +5010,7 @@ exports.getShutdownStatus = function (req, res) {
       shutdown: getIsShutdown()
     });
   } catch (err) {
-    ctx.logger.error('getShutdownStatus error %s', err.stack);
+    ctx.logger.error('getShutdownStatus error', err);
     res.status(500).json({error: 'Internal server error'});
   }
 };
@@ -4735,7 +5027,7 @@ exports.getEditorConnectionsCount = function (req, res) {
     }
     ctx.logger.info('getConnectionsCount count=%d', count);
   } catch (err) {
-    ctx.logger.error('getConnectionsCount error %s', err.stack);
+    ctx.logger.error('getConnectionsCount error', err);
   } finally {
     res.setHeader('Content-Type', 'text/plain');
     res.send(count.toString());
