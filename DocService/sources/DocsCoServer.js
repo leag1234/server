@@ -518,6 +518,10 @@ function fillJwtByConnection(ctx, conn) {
     doc.key = conn.docId;
     doc.permissions = conn.permissions;
     doc.ds_encrypted = conn.encrypted;
+    // the url and type a verified token signed at open, so a reconnect that has to download again opens that url
+    // as an authorized request, not one the client names
+    doc.url = conn.signedUrl;
+    doc.fileType = conn.signedFileType;
     const edit = payload.editorConfig;
     //todo
     //edit.callbackUrl = callbackUrl;
@@ -1720,6 +1724,7 @@ exports.sendServerRequest = sendServerRequest;
 exports.createSaveTimer = createSaveTimer;
 exports.changeConnectionInfo = changeConnectionInfo;
 exports.signToken = signToken;
+exports.fillJwtByConnection = fillJwtByConnection;
 exports.publish = publish;
 exports.addTask = addTask;
 exports.addDelayed = addDelayed;
@@ -2760,14 +2765,15 @@ exports.install = function (server, app, callbackFunction) {
     if (data.token && data.user) {
       ctx.setUserId(data.user.id);
       const [licenseInfo] = yield tenantManager.getTenantLicense(ctx);
-      let isDecoded = false;
+      // the url a verified token carried; only that url may be opened as an authorized request
+      let signedUrl;
+      let signedFileType;
       //check jwt
       const token = data.jwtSession || data.jwtOpen;
       if (tenTokenEnableBrowser || token) {
         const purpose = data.jwtSession ? constants.JWT_PURPOSE_EDITOR_SESSION : constants.JWT_PURPOSE_BROWSER_OPEN;
         const checkJwtRes = yield checkJwt(ctx, token, purpose);
         if (checkJwtRes.decoded) {
-          isDecoded = true;
           const decoded = checkJwtRes.decoded;
           let fillDataFromJwtRes = false;
           if (wopiClient.isWopiJwtToken(decoded)) {
@@ -2776,10 +2782,14 @@ exports.install = function (server, app, callbackFunction) {
           } else if (decoded.editorConfig && undefined !== decoded.editorConfig.ds_sessionTimeConnect) {
             //reconnection
             fillDataFromJwtRes = fillDataFromJwt(ctx, decoded, data);
+            // a session token carries the url signed at open; one issued without it leaves the client url unsigned
+            signedUrl = decoded.document?.url;
+            signedFileType = decoded.document?.fileType;
           } else if (decoded.version) {
             //version required, but maybe add new type like jwtSession?
             //version history
             fillDataFromJwtRes = fillVersionHistoryFromJwt(ctx, decoded, data);
+            signedUrl = data.openCmd?.url;
           } else {
             //opening
             const validationErr = validateAuthToken(data, decoded);
@@ -2795,6 +2805,8 @@ exports.install = function (server, app, callbackFunction) {
                 fillDataFromJwtRes = fillDataFromJwt(ctx, decoded, data);
               }
             }
+            signedUrl = decoded.document?.url;
+            signedFileType = decoded.document?.fileType;
           }
           if (!fillDataFromJwtRes) {
             ctx.logger.warn('fillDataFromJwt return false');
@@ -2826,7 +2838,9 @@ exports.install = function (server, app, callbackFunction) {
       if (data.openCmd) {
         cmd = new commonDefines.InputCommand(data.openCmd);
         cmd.setDocId(docId);
-        if (isDecoded) {
+        // an authorized request skips the private-address filter and carries the outbox token, so it must mean
+        // "this url was signed", not "some token verified"
+        if (signedUrl && signedUrl === cmd.getUrl()) {
           cmd.setWithAuthorization(true);
         }
       }
@@ -2912,6 +2926,8 @@ exports.install = function (server, app, callbackFunction) {
       const curUserId = curUserIdOriginal + curIndexUser;
       conn.tenant = tenantManager.getTenantByConnection(ctx, conn);
       conn.docId = data.docid;
+      conn.signedUrl = signedUrl;
+      conn.signedFileType = signedFileType;
       conn.permissions = data.permissions;
       conn.user = {
         id: curUserId,
