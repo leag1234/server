@@ -6,11 +6,18 @@
 
 #### BASE ####
 FROM ubuntu:24.04 AS web-base
-    RUN apt-get update && \
-        apt-get install -y ca-certificates curl gnupg openjdk-21-jdk wget zip brotli bzip2 && \
-        curl -fsSL https://deb.nodesource.com/setup_24.x | bash - && \
-        apt-get install -y nodejs && \
-        npm install -g @yao-pkg/pkg@6.24.0 grunt-cli && \
+    # apt doesn't retry a 404 or a size mismatch, which a mirror server that
+    # lags behind the index gives for a while: try again on a fresh index
+    RUN for attempt in 1 2 3 4 5; do \
+            apt-get update && \
+            apt-get install -y ca-certificates curl gnupg wget zip brotli bzip2 && \
+            curl -fsSL https://deb.nodesource.com/setup_24.x | bash - && \
+            apt-get install -y nodejs && \
+            npm install -g @yao-pkg/pkg@6.24.0 grunt-cli && \
+            break; \
+            [ "$attempt" -lt 5 ] || exit 1; \
+            sleep 60; \
+        done && \
         rm -rf /var/lib/apt/lists/*
 
 #### SERVER ####
@@ -26,23 +33,30 @@ FROM web-base AS server
 
     ENV PRODUCT_VERSION=${PRODUCT_VERSION}
 
-    COPY server/Common/package*.json /server/Common/
-    RUN --mount=type=cache,target=/root/.npm cd /server/Common && npm install
+    COPY server/Common/package.json server/Common/npm-shrinkwrap.json /server/Common/
+    RUN --mount=type=cache,target=/root/.npm cd /server/Common && npm ci
 
-    COPY server/DocService/package*.json /server/DocService/
-    RUN --mount=type=cache,target=/root/.npm cd /server/DocService && npm install
+    COPY server/DocService/package.json server/DocService/npm-shrinkwrap.json /server/DocService/
+    # sharp's install script downloads libvips by itself, without the retries
+    # npm has for the registry
+    RUN --mount=type=cache,target=/root/.npm cd /server/DocService && \
+        for attempt in 1 2 3; do \
+            npm ci && break; \
+            [ "$attempt" -lt 3 ] || exit 1; \
+            sleep 30; \
+        done
 
-    COPY server/FileConverter/package*.json /server/FileConverter/
-    RUN --mount=type=cache,target=/root/.npm cd /server/FileConverter && npm install
+    COPY server/FileConverter/package.json server/FileConverter/npm-shrinkwrap.json /server/FileConverter/
+    RUN --mount=type=cache,target=/root/.npm cd /server/FileConverter && npm ci
 
-    COPY server/Metrics/package*.json /server/Metrics/
-    RUN --mount=type=cache,target=/root/.npm cd /server/Metrics && npm install
+    COPY server/Metrics/package.json server/Metrics/npm-shrinkwrap.json /server/Metrics/
+    RUN --mount=type=cache,target=/root/.npm cd /server/Metrics && npm ci
 
     COPY server/AdminPanel/server/package*.json /server/AdminPanel/server/
-    RUN --mount=type=cache,target=/root/.npm cd /server/AdminPanel/server && npm install
+    RUN --mount=type=cache,target=/root/.npm cd /server/AdminPanel/server && npm ci
 
     COPY server/AdminPanel/client/package*.json /server/AdminPanel/client/
-    RUN --mount=type=cache,target=/root/.npm cd /server/AdminPanel/client && npm install
+    RUN --mount=type=cache,target=/root/.npm cd /server/AdminPanel/client && npm ci
 
     COPY server/ /server
 
@@ -50,6 +64,9 @@ FROM web-base AS server
     COPY --from=brand-icons /[s]erver /server/
 
     ENV BUILD_ROOT=${BUILD_ROOT}
+
+    # Fail before pkg silently drops a module whose pkg.scripts entry matches no file.
+    RUN cd /server && npm run check:pkg-scripts
 
     RUN TARGETARCH_PKG=$(echo "$TARGETARCH" | sed 's/amd64/x64/') && \
         cd /server/Common && \
@@ -62,6 +79,11 @@ FROM web-base AS server
         pkg . -t linux-"$TARGETARCH_PKG" -o "${BUILD_ROOT}/metrics" && \
         cd /server/AdminPanel/server && \
         pkg . -t linux-"$TARGETARCH_PKG" -o "${BUILD_ROOT}/adminpanel"
+
+    # Licence list and texts of the npm packages bundled above, from the installed packages
+    RUN node /server/3d-party-lic-report/npm-licences.js "${BUILD_ROOT}/licenses" \
+            /server/Common /server/DocService /server/FileConverter /server/Metrics \
+            /server/AdminPanel/server /server/AdminPanel/client
 
     ENV APP_NAME=${COMPANY_NAME}
 
